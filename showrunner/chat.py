@@ -1,6 +1,7 @@
 """Chat sources. Each one pushes ChatMessage objects onto the show runner's queue; nothing
 downstream knows or cares where chat came from."""
 import asyncio
+import collections
 import json
 import logging
 import random
@@ -36,16 +37,21 @@ class KickChat:
     web player reads it: a guest connection token, no login, no app, no public URL. It is
     unofficial and may change; the official webhook path is the long-term primary.
 
-    Guest tokens expire (~45 min), so the connection is renewed well before that."""
+    Guest tokens expire (~45 min), so the connection is renewed well before that. The new connection
+    opens before the old one closes (messages seen on both are dropped by id), so a renewal never
+    leaves a gap in which chat goes unread."""
     API = "https://web.kick.com/api/v1/realtime"
     UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36"
     RENEW_S = 35 * 60
+    OVERLAP_S = 20                           # the old connection keeps reading this long after the new one opens
 
     def __init__(self, queue: asyncio.Queue, channel_id: int, follows: asyncio.Queue | None = None):
         self.queue, self.channel_id = queue, int(channel_id)
         self.follows = follows               # gets ("name", username) and ("count", new_followers)
         self.last_message_at = 0.0
         self._followers_high = None          # high-water mark: unfollow + refollow isn't a new follower
+        self._seen = collections.deque(maxlen=1000)   # recent message ids, for the renewal overlap
+        self._seen_set: set[str] = set()
 
     async def _credentials(self):
         import uuid
@@ -84,34 +90,52 @@ class KickChat:
             self.follows.put_nowait(("count", n - self._followers_high))
         self._followers_high = max(n, self._followers_high or 0)
 
+    async def _session(self, renew: asyncio.Event):
+        """One connection: reads until it's time to renew, signals for its successor, then keeps reading
+        through the overlap before closing."""
+        url, token = await self._credentials()
+        async with websockets.connect(url, ping_interval=None, user_agent_header=self.UA) as ws:
+            await ws.send(json.dumps({"id": 1, "connect": {"token": token, "name": "js"}}))
+            await ws.send(json.dumps({"id": 2, "subscribe": {"channel": f"chatrooms.{self.channel_id}.v2"}}))
+            await ws.send(json.dumps({"id": 3, "subscribe": {"channel": f"channel.{self.channel_id}"}}))
+            log.info("kick chat connected (channel %s)", self.channel_id)
+            loop = asyncio.get_running_loop()
+            renew_at, close_at = loop.time() + self.RENEW_S, None
+            while close_at is None or loop.time() < close_at:
+                if close_at is None and loop.time() >= renew_at:
+                    log.info("kick chat: renewing guest connection")
+                    renew.set()
+                    close_at = loop.time() + self.OVERLAP_S
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), 60)   # server pings every ~25 s
+                except asyncio.TimeoutError:
+                    raise ConnectionError("no traffic for 60 s")
+                for line in str(raw).splitlines():
+                    if line.strip() == "{}":
+                        await ws.send("{}")                   # pong
+                    else:
+                        self._handle(line)
+
     async def run(self):
         backoff = 1
         while True:
-            try:
-                url, token = await self._credentials()
-                async with websockets.connect(url, ping_interval=None, user_agent_header=self.UA) as ws:
-                    await ws.send(json.dumps({"id": 1, "connect": {"token": token, "name": "js"}}))
-                    await ws.send(json.dumps({"id": 2, "subscribe": {"channel": f"chatrooms.{self.channel_id}.v2"}}))
-                    await ws.send(json.dumps({"id": 3, "subscribe": {"channel": f"channel.{self.channel_id}"}}))
-                    log.info("kick chat connected (channel %s)", self.channel_id)
-                    backoff = 1
-                    renew_at = asyncio.get_running_loop().time() + self.RENEW_S
-                    while asyncio.get_running_loop().time() < renew_at:
-                        try:
-                            raw = await asyncio.wait_for(ws.recv(), 60)   # server pings every ~25 s
-                        except asyncio.TimeoutError:
-                            raise ConnectionError("no traffic for 60 s")
-                        for line in str(raw).splitlines():
-                            if line.strip() == "{}":
-                                await ws.send("{}")                   # pong
-                            else:
-                                self._handle(line)
-                    log.info("kick chat: renewing guest connection")
-                    continue
-            except Exception as e:
-                log.warning("kick chat dropped (%s); retrying in %ss", type(e).__name__, backoff)
+            renew = asyncio.Event()
+            session = asyncio.create_task(self._session(renew))
+            waiter = asyncio.create_task(renew.wait())
+            await asyncio.wait({session, waiter}, return_when=asyncio.FIRST_COMPLETED)
+            if not session.done():
+                # Renewing: the old session finishes its overlap on its own; start the next one now.
+                session.add_done_callback(lambda t: t.cancelled() or t.exception() and
+                                          log.warning("kick chat: old connection ended badly (%s)", type(t.exception()).__name__))
+                backoff = 1
+                continue
+            waiter.cancel()
+            e = session.exception()
+            log.warning("kick chat dropped (%s); retrying in %ss", type(e).__name__ if e else "closed", backoff)
             await asyncio.sleep(backoff)
             backoff = min(30, backoff * 2)
+            if renew.is_set():
+                backoff = 1
 
     def _handle(self, line: str):
         try:
@@ -137,6 +161,13 @@ class KickChat:
                               staff=bool(badges & {"broadcaster", "moderator"}))
         except (ValueError, KeyError, TypeError):
             return
+        if msg.id:
+            if msg.id in self._seen_set:
+                return                                         # already read on the other connection
+            if len(self._seen) == self._seen.maxlen:
+                self._seen_set.discard(self._seen[0])
+            self._seen.append(msg.id)
+            self._seen_set.add(msg.id)
         self.last_message_at = asyncio.get_running_loop().time()
         if not self.queue.full():
             self.queue.put_nowait(msg)
