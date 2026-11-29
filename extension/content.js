@@ -125,7 +125,7 @@
            after reflows; hold it to its desktop shape, fitted to the window. */
         article[data-game-frame] [data-testid$="-surface"] { aspect-ratio: 1214 / 630 !important;
           height: auto !important; min-height: 0 !important;
-          max-height: calc(100vh - 90px) !important; }`;
+          max-height: calc(100vh - var(--hubie-card-extra, 90px)) !important; }`;
     } else if (st) {
       st.remove();
     }
@@ -144,6 +144,14 @@
     if (scrollX || scrollY) window.scrollTo(0, 0);
     const a = deepAll('article[data-game-frame]')[0];
     const r = a && a.getBoundingClientRect();
+    // The card's header and bottom bar differ per game (Wheel and Max Win grew taller on
+    // 2026-11-14 and overflowed a fixed 90 px allowance), so measure them and fit the surface.
+    const surf = a && a.querySelector('[data-testid$="-surface"]');
+    if (r && surf) {
+      const extra = Math.ceil(r.height - surf.getBoundingClientRect().height) + 8;
+      const cur = parseFloat(document.documentElement.style.getPropertyValue('--hubie-card-extra')) || 90;
+      if (Math.abs(extra - cur) > 2) document.documentElement.style.setProperty('--hubie-card-extra', extra + 'px');
+    }
     const ok = r && r.top >= -4 && r.bottom <= innerHeight + 4 && r.width > innerWidth * 0.8;
     if (ok || Date.now() - lastBad < 10000) return;
     lastBad = Date.now();
