@@ -38,7 +38,7 @@ grind_line_every = 10       # Max Win spins back to back until a hit; a line eve
 
 [safety]
 chat_safe = 0.55            # chat below this never reaches the stream
-chat_reply = 0.4            # reply-worthiness needed for Hubie to answer out loud (messages naming him always get one)
+chat_reply = 0.2            # reply-worthiness needed for Hubie to answer out loud (messages naming him always get one); replies are still ranked, best first
 output_safe = 0.6           # Hubie's own lines below this are never spoken
 
 [persona]

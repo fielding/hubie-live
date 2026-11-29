@@ -111,14 +111,14 @@ def normalize(text: str) -> str:
 
 class Safety:
     def __init__(self, thresholds: dict | None = None, commands: set[str] | None = None):
-        self.t = {"safe": 0.75, "reply": 0.9, "out_safe": 0.8, "steering": 0.3, "user_gap_s": 3.0} | (thresholds or {})
+        self.t = {"safe": 0.75, "reply": 0.9, "out_safe": 0.8, "steering": 0.3, "user_window_s": 10.0, "user_max": 4} | (thresholds or {})
         self.commands = commands or set()           # vote commands (games)
         self.info_commands: set[str] = set()        # fixed-reply commands (config.toml)
 
     def apply(self, cfg):
         self.t.update(safe=cfg.chat_safe, reply=cfg.chat_reply, out_safe=cfg.output_safe)
         self.info_commands = set(cfg.commands)
-        self._last_by_user: dict[str, float] = {}
+        self._last_by_user: dict[str, list[float]] = {}
         self._canned_at: dict[str, float] = {}
         self._client = httpx.AsyncClient(timeout=8.0)
         self._sem = asyncio.Semaphore(4)
@@ -149,10 +149,12 @@ class Safety:
             # Keep one argument: "!mines 10" is a vote for Mines AND a mine-count pick.
             arg = text.split()[1:2]
             return Verdict("command", first + (" " + arg[0][:4] if arg and arg[0].isdigit() else ""))
-        # Rate limit per user before spending a classifier call.
-        if now - self._last_by_user.get(msg.user, 0) < self.t["user_gap_s"]:
+        # Rate limit per user before spending a classifier call: a few quick lines in a row are normal
+        # ("hey hubie" / "how's it going"), so only a flood is cut off.
+        recent = [t for t in self._last_by_user.get(msg.user, ()) if now - t < self.t["user_window_s"]]
+        if len(recent) >= self.t["user_max"]:
             return Verdict("ignore", "rate_limited")
-        self._last_by_user[msg.user] = now
+        self._last_by_user[msg.user] = recent + [now]
         if len(self._last_by_user) > 5000:
             self._last_by_user.clear()
         if first in self.info_commands:
